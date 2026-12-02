@@ -977,9 +977,10 @@ const upload = await pinata.upload.public.file(massiveFile);
 
 If you want to take advantage of resumable uploads then we would recommend using one of the [TUS clients](https://tus.io/implementations) and taking note of the following:
 
-- Upload chunk size must be smaller than 50MB
+- Upload chunk size must be 50 MiB or smaller
 - Instead of using the form data fields for `group_id` or `keyvalues` these can be passed directly into the upload metadata (see example below)
 - Headers must include the Authorization with your [Pinata JWT](/account-management/api-keys)
+- Headers should include `Prefer: respond-async`. It is required for files larger than 10 GiB (see [Upload limits](#upload-limits)). With it, Pinata finishes registering the file shortly after the last chunk, so [wait for the upload to be ready](#waiting-for-an-upload-to-finish) before you use it
 
 Here is an example of an upload to Pinata using the `tus-js-client`
 
@@ -1004,7 +1005,10 @@ async function resumeUpload(file) {
         network: "public",
         keyvalues: JSON.stringifiy({ env: "prod" }), // keyvalues
       },
-      headers: { Authorization: `Bearer ${process.env.PINATA_JWT}` }, // auth header
+      headers: {
+        Authorization: `Bearer ${process.env.PINATA_JWT}`, // auth header
+        Prefer: "respond-async", // required above 10 GiB
+      },
       uploadSize: fileStats.size,
       onError: function (error) {
         console.log("Failed because: " + error);
@@ -1013,8 +1017,10 @@ async function resumeUpload(file) {
         const percentage = ((bytesUploaded / bytesTotal) * 100).toFixed(2);
         console.log(percentage + "%");
       },
-      onSuccess: function () {
-        console.log("Upload completed!");
+      onSuccess: async function () {
+        // the last chunk is in; wait until Pinata has registered the file
+        const cid = await waitUntilReady(upload.url);
+        console.log("Upload completed! CID:", cid);
       },
     });
 
@@ -1024,6 +1030,53 @@ async function resumeUpload(file) {
   }
 }
 ```
+
+### Waiting for an upload to finish
+
+When you send `Prefer: respond-async`, the last chunk is accepted right away and Pinata registers the file afterwards, which takes longer for larger files. Send `HEAD` requests to the upload URL until the `Upload-Status` header is `ready`. The file's CID is then in the `Upload-Cid` header.
+
+| `Upload-Status` | Meaning |
+| --- | --- |
+| `receiving` | Chunks are still arriving |
+| `processing` | Every byte arrived and Pinata is registering the file |
+| `ready` | The file is registered, and `Upload-Cid` holds its CID |
+| `failed` | The upload did not succeed, and `Upload-Error` says why |
+
+```typescript
+async function waitUntilReady(uploadUrl: string): Promise<string> {
+  while (true) {
+    const res = await fetch(uploadUrl, {
+      method: "HEAD",
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        Authorization: `Bearer ${process.env.PINATA_JWT}`,
+        Prefer: "respond-async",
+      },
+    });
+    const status = res.headers.get("Upload-Status");
+    const cid = res.headers.get("Upload-Cid");
+    if (status === "ready" || (status === null && cid)) return cid!;
+    if (status === "failed") throw new Error(res.headers.get("Upload-Error") ?? "Upload failed");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+```
+
+<Note>
+  The Pinata SDK sends `Prefer: respond-async` and waits for the upload to be ready for you.
+</Note>
+
+### Upload limits
+
+| Plan | Largest file |
+| --- | --- |
+| Free | 1 GB |
+| Paid | 50 GiB |
+
+- 1 GiB is 1,073,741,824 bytes.
+- Files larger than 10 GiB must be uploaded with resumable uploads and the `Prefer: respond-async` header. Without the header, the upload is refused with HTTP 413.
+- An upload larger than your limit is refused with HTTP 413.
+- Need a larger limit? Contact [team@pinata.cloud](mailto:team@pinata.cloud).
 
 ## Upload by CAR File 
 
